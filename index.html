@@ -527,8 +527,12 @@
     },
 
     // ── Roster de NPCs + Grupos (só leitura pela ficha, escrita pelo hub) ──
-    async setNpcRoster(campaignId, npcs, groups) {
-      await setDoc(npcRosterDoc(campaignId), { npcs, groups, updatedAt: Date.now() });
+    async setNpcRoster(campaignId, npcs, groups, writerId) {
+      await setDoc(npcRosterDoc(campaignId), { npcs, groups, updatedAt: Date.now(), writerId: writerId || null });
+    },
+    // Versão pro hub: diz se o documento existe e quem escreveu por último.
+    watchNpcRosterDoc(campaignId, cb) {
+      return onSnapshot(npcRosterDoc(campaignId), snap => cb(snap.exists() ? snap.data() : null));
     },
     watchNpcRoster(campaignId, cb) {
       return onSnapshot(npcRosterDoc(campaignId), snap => cb(snap.exists() ? { npcs: snap.data().npcs || [], groups: snap.data().groups || [] } : { npcs: [], groups: [] }));
@@ -1758,6 +1762,7 @@ function enterCamp(id) {
   initCloudWildRegionsForCampaign(id);
   initCloudFishingSpotsForCampaign(id);
   watchCampaignMetaForLocalCopy(id);
+  watchNpcRosterForCamp(id);
   rememberLastCamp(id);
   autoLoginRememberedPlayer(id);
   if (autoUnlockRememberedMaster(id) && _rememberedMode === 'master') setMode('master');
@@ -1914,7 +1919,38 @@ function createNpcGroup() {
 // controlando um combate de Líder de Ginásio) possa ler de lá e escolher.
 function syncNpcRoster() {
   const c = curCamp(); if (!c || !window.cloudPokenav?.ready) return;
-  window.cloudPokenav.setNpcRoster(c.id, c.npcs || [], c.npcGroups || []).catch(e => window.reportCloudError && window.reportCloudError(e, 'salvar NPCs'));
+  // Só envia depois de ter lido a lista da nuvem ao menos uma vez — senão
+  // um navegador com uma cópia antiga (ex.: outro PC) sobrescreveria a lista
+  // boa da nuvem só por entrar como Mestre.
+  if (!_npcRosterLoaded[c.id]) return;
+  window.cloudPokenav.setNpcRoster(c.id, c.npcs || [], c.npcGroups || [], _hubSessionWriterId).catch(e => window.reportCloudError && window.reportCloudError(e, 'salvar NPCs'));
+}
+
+// Lê a lista de NPCs + Grupos da nuvem e mantém a cópia local igual a ela
+// (a nuvem é a fonte da verdade). Antes o hub só ESCREVIA essa lista, nunca
+// lia — então NPCs criados/editados num navegador não apareciam em outro.
+// Se ainda não existe lista na nuvem, sobe a cópia local deste navegador.
+const _npcRosterLoaded = {};
+const _npcRosterUnsubs = {};
+function watchNpcRosterForCamp(campaignId) {
+  if (!window.cloudPokenav?.ready || !window.cloudPokenav.watchNpcRosterDoc) return;
+  if (_npcRosterUnsubs[campaignId]) return; // já tem um watch rodando
+  _npcRosterUnsubs[campaignId] = window.cloudPokenav.watchNpcRosterDoc(campaignId, (docData) => {
+    const c = campData.campaigns.find(x => x.id === campaignId);
+    if (!c) return;
+    const firstLoad = !_npcRosterLoaded[campaignId];
+    _npcRosterLoaded[campaignId] = true;
+    if (!docData) {
+      // Nada na nuvem ainda: este navegador vira a fonte inicial.
+      if (firstLoad && ((c.npcs || []).length || (c.npcGroups || []).length) && sess.campId === campaignId) syncNpcRoster();
+      return;
+    }
+    if (docData.writerId && docData.writerId === _hubSessionWriterId) return; // eco da própria escrita
+    c.npcs = Array.isArray(docData.npcs) ? docData.npcs : [];
+    c.npcGroups = Array.isArray(docData.groups) ? docData.groups : [];
+    try { safeStorage.set(CAMP_KEY, JSON.stringify(campData)); } catch (e) {}
+    if (sess.campId === campaignId && typeof renderNpcs === 'function') renderNpcs();
+  });
 }
 
 function renameNpcGroup(groupId) {
@@ -3603,7 +3639,7 @@ restoreRememberedSession();
 // tiver entrado numa campanha antes do Firebase terminar de iniciar,
 // isso garante que os perfis da nuvem ainda sejam carregados.
 window.addEventListener('firebase-ready', () => {
-  if (sess.campId) { initCloudProfilesForCampaign(sess.campId); initCloudWildRegionsForCampaign(sess.campId); initCloudFishingSpotsForCampaign(sess.campId); }
+  if (sess.campId) { initCloudProfilesForCampaign(sess.campId); initCloudWildRegionsForCampaign(sess.campId); initCloudFishingSpotsForCampaign(sess.campId); watchNpcRosterForCamp(sess.campId); }
   initCloudSyncForAllLocalCampaigns();
   pushCampsToCloud(); // garante que campanhas criadas antes desse recurso existir também fiquem visíveis por código
 });
